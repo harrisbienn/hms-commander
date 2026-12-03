@@ -33,7 +33,8 @@ logger = get_logger(__name__)
 
 _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 _SUBBASIN_PRODUCT_METHODS = HmsSubbasinTransfer.METHODS | {
-    HmsSubbasinTransfer.DELIVERED_METHOD
+    HmsSubbasinTransfer.DELIVERED_METHOD,
+    HmsSubbasinTransfer.INTERVAL_ALIGNED_METHOD,
 }
 
 
@@ -62,6 +63,7 @@ class HmsScenarioWorker:
     DELIVERED_REQUEST_SCHEMA = "hms-commander/scenario-worker-request/1.2"
     SOURCE_RUN_REQUEST_SCHEMA = "hms-commander/scenario-worker-request/1.3"
     FORECAST_REQUEST_SCHEMA = "hms-commander/scenario-worker-request/1.4"
+    INTERVAL_ALIGNED_REQUEST_SCHEMA = "hms-commander/scenario-worker-request/1.5"
     RESULT_SCHEMA = "hms-commander/scenario-worker-result/1.0"
     FORECAST_RESULT_SCHEMA = "hms-commander/scenario-worker-result/1.1"
 
@@ -183,6 +185,7 @@ class HmsScenarioWorker:
             if request["schema"] in {
                 HmsScenarioWorker.SOURCE_RUN_REQUEST_SCHEMA,
                 HmsScenarioWorker.FORECAST_REQUEST_SCHEMA,
+                HmsScenarioWorker.INTERVAL_ALIGNED_REQUEST_SCHEMA,
             }:
                 if workspace.run_name != source_model["run"]:
                     raise HmsScenarioWorkerError(
@@ -269,24 +272,21 @@ class HmsScenarioWorker:
                                 encoding="utf-8"
                             )
                         )
-                        delivered = (
-                            transfer_config["method"]
-                            == HmsSubbasinTransfer.DELIVERED_METHOD
-                        )
-                        allocation_method = (
-                            HmsSubbasinTransfer.CENTER_METHOD
-                            if delivered
-                            else transfer_config["method"]
-                        )
+                        method = transfer_config["method"]
+                        centroid_writers = {
+                            HmsSubbasinTransfer.DELIVERED_METHOD: (
+                                HmsSubbasinTransfer.apply_delivered_transfer_map_to_dss
+                            ),
+                            HmsSubbasinTransfer.INTERVAL_ALIGNED_METHOD: (
+                                HmsSubbasinTransfer.apply_interval_aligned_transfer_map_to_dss
+                            ),
+                        }
+                        allocation_method = HmsSubbasinTransfer.CENTER_METHOD if method in centroid_writers else method
                         if transfer_map.get("method") != allocation_method:
                             raise ValueError(
                                 "transfer-map method differs from worker request"
                             )
-                        publish = (
-                            HmsSubbasinTransfer.apply_delivered_transfer_map_to_dss
-                            if delivered
-                            else HmsSubbasinTransfer.apply_transfer_map_to_dss
-                        )
+                        publish = centroid_writers.get(method, HmsSubbasinTransfer.apply_transfer_map_to_dss)
                         transfer_manifest = publish(
                             artifact.dss_file,
                             transfer_map,
@@ -523,6 +523,7 @@ class HmsScenarioWorker:
             HmsScenarioWorker.DELIVERED_REQUEST_SCHEMA,
             HmsScenarioWorker.SOURCE_RUN_REQUEST_SCHEMA,
             HmsScenarioWorker.FORECAST_REQUEST_SCHEMA,
+            HmsScenarioWorker.INTERVAL_ALIGNED_REQUEST_SCHEMA,
         }:
             raise HmsScenarioWorkerError(
                 f"Unsupported HMS worker request schema: {payload['schema']!r}",
@@ -547,6 +548,7 @@ class HmsScenarioWorker:
         preserve_source_run = payload["schema"] in {
             HmsScenarioWorker.SOURCE_RUN_REQUEST_SCHEMA,
             HmsScenarioWorker.FORECAST_REQUEST_SCHEMA,
+            HmsScenarioWorker.INTERVAL_ALIGNED_REQUEST_SCHEMA,
         }
         _require_keys(
             source_model,
@@ -705,9 +707,19 @@ class HmsScenarioWorker:
                 HmsScenarioWorker.DELIVERED_REQUEST_SCHEMA,
                 HmsScenarioWorker.SOURCE_RUN_REQUEST_SCHEMA,
                 HmsScenarioWorker.FORECAST_REQUEST_SCHEMA,
+                HmsScenarioWorker.INTERVAL_ALIGNED_REQUEST_SCHEMA,
             }:
                 raise HmsScenarioWorkerError(
                     "delivered-centroid transfer requires request 1.2 or later",
+                    classification="invalid_request",
+                    exit_code=2,
+                )
+            if (
+                transfer.get("method") == HmsSubbasinTransfer.INTERVAL_ALIGNED_METHOD
+                and payload["schema"] != HmsScenarioWorker.INTERVAL_ALIGNED_REQUEST_SCHEMA
+            ):
+                raise HmsScenarioWorkerError(
+                    "interval-aligned centroid transfer requires static request 1.5",
                     classification="invalid_request",
                     exit_code=2,
                 )

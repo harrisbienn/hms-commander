@@ -74,3 +74,13 @@ can select `hms-subbasin-centroid-delivered-v1` explicitly; it consumes an
 authenticated centroid/full-cell allocation map and calls the delivered API.
 Requests 1.0/1.1 reject this publication method. No model is automatically switched
 and no engineering or forecast approval is granted by a successful publication.
+
+## Interval-aligned centroid publication
+
+Use `apply_interval_aligned_transfer_map_to_dss()` to publish HMS excess for
+the interval ending at each source timestamp. A five-minute value ending at
+00:05 occupies the DSS interval from 00:00 to 00:05. The method takes the same
+arguments as `apply_delivered_transfer_map_to_dss()` and accepts the same
+centroid/full-cell allocation map. The DSS origin uses the same whole-cell
+snapping as the delivered method. Product and audit 4.0 record both origins,
+the source and published windows, and a zero-minute label offset.

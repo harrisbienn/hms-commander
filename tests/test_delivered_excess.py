@@ -126,6 +126,20 @@ def test_delivered_publication_preserves_values_and_reports_actual_shift(
         "/SHG/BASIN/PRECIPITATION///EXCESS/",
         **options,
     )
+    aligned = HmsSubbasinTransfer.apply_interval_aligned_transfer_map_to_dss(
+        source, mapping, tmp_path / "aligned.dss", "/SHG/BASIN/PRECIPITATION///EXCESS/", **options
+    )
+    np.testing.assert_array_equal(captured[2][0], captured[1][0])
+    assert captured[2][2] == captured[1][2]
+    assert captured[2][1] == captured[0][1]
+    assert aligned["method"] == HmsSubbasinTransfer.INTERVAL_ALIGNED_METHOD
+    assert aligned["output"]["start"] == normal["output"]["start"]
+    assert aligned["output"]["end"] == normal["output"]["end"]
+    assert aligned["publication"]["label_offset_minutes"] == 0
+    assert aligned["publication"]["allocation_origin"] == origin
+    assert aligned["publication"]["dss_origin"] == snapped
+    assert aligned["volume"] == delivered["volume"]
+    assert aligned["transfer_map_sha256"] == delivered["transfer_map_sha256"]
     np.testing.assert_array_equal(captured[0][0], captured[1][0])
     assert captured[0][2]["origin"] == origin
     assert captured[1][2]["origin"] == snapped
@@ -143,22 +157,19 @@ def test_delivered_publication_preserves_values_and_reports_actual_shift(
         == normal["output"]["start"]
     )
     assert delivered["forecast_eligible"] is False
-    for name, document in (
-        ("subbasin-volume-excess-product", delivered),
-        (
-            "subbasin-volume-transfer-audit",
-            json.loads((tmp_path / "delivered.audit.json").read_text()),
-        ),
-    ):
-        schema = json.loads(
-            files("hms_commander")
-            .joinpath(f"contracts/{name}-v3.0.schema.json")
-            .read_text()
-        )
-        pytest.importorskip("jsonschema").validate(document, schema)
-        key = "manifest_sha256" if "product" in name else "audit_sha256"
-        unsigned = dict(document)
-        assert unsigned.pop(key) == _canonical_sha256(unsigned)
+    for version, product, stem in (("3.0", delivered, "delivered"), ("4.0", aligned, "aligned")):
+        audit = json.loads((tmp_path / f"{stem}.audit.json").read_text())
+        assert audit["publication"] == product["publication"]
+        for name, document, key in (
+            ("subbasin-volume-excess-product", product, "manifest_sha256"),
+            ("subbasin-volume-transfer-audit", audit, "audit_sha256"),
+        ):
+            schema = json.loads(
+                files("hms_commander").joinpath(f"contracts/{name}-v{version}.schema.json").read_text()
+            )
+            pytest.importorskip("jsonschema").validate(document, schema)
+            unsigned = dict(document)
+            assert unsigned.pop(key) == _canonical_sha256(unsigned)
     with pytest.raises(FileExistsError):
         HmsSubbasinTransfer.apply_delivered_transfer_map_to_dss(
             source,
