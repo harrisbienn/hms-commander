@@ -22,8 +22,16 @@ from hms_commander import (
 from hms_commander.HmsScenarioWorker import HmsScenarioWorkerError
 
 FLOW_PATH = "//OUTLET/FLOW//5Minute/RUN:SCENARIO/"
-SUBBASIN_PRODUCT_METHODS = HmsSubbasinTransfer.METHODS | {
-    HmsSubbasinTransfer.DELIVERED_METHOD
+SNAPPED_WRITERS = {
+    HmsSubbasinTransfer.DELIVERED_METHOD: "apply_delivered_transfer_map_to_dss",
+    HmsSubbasinTransfer.INTERVAL_ALIGNED_METHOD: "apply_interval_aligned_transfer_map_to_dss",
+}
+SUBBASIN_PRODUCT_METHODS = HmsSubbasinTransfer.METHODS | SNAPPED_WRITERS.keys()
+PRODUCT_SCHEMAS = {
+    HmsSubbasinTransfer.METHOD: HmsSubbasinTransfer.PRODUCT_SCHEMA,
+    HmsSubbasinTransfer.CENTER_METHOD: "hms-commander/subbasin-volume-excess-product/2.0",
+    HmsSubbasinTransfer.DELIVERED_METHOD: "hms-commander/subbasin-volume-excess-product/3.0",
+    HmsSubbasinTransfer.INTERVAL_ALIGNED_METHOD: "hms-commander/subbasin-volume-excess-product/4.0",
 }
 
 
@@ -85,7 +93,7 @@ def _install_success_fakes(monkeypatch, request: dict) -> dict[str, int]:
 
     def prepare(*_args, **_kwargs):
         calls["prepare"] += 1
-        if request["schema"] == HmsScenarioWorker.SOURCE_RUN_REQUEST_SCHEMA:
+        if request["source_model"].get("run_name_policy") == "preserve-source":
             assert _kwargs["run_name_policy"] == "preserve-source"
             run_name = request["source_model"]["run"]
         else:
@@ -242,15 +250,7 @@ def _install_success_fakes(monkeypatch, request: dict) -> dict[str, int]:
                 audit.write_text("{}", encoding="utf-8")
                 manifest_path = output.with_suffix(".manifest.json")
                 manifest = {
-                    "schema": (
-                        "hms-commander/subbasin-volume-excess-product/3.0"
-                        if transfer["method"] == HmsSubbasinTransfer.DELIVERED_METHOD
-                        else (
-                            "hms-commander/subbasin-volume-excess-product/2.0"
-                            if transfer["method"] == HmsSubbasinTransfer.CENTER_METHOD
-                            else HmsSubbasinTransfer.PRODUCT_SCHEMA
-                        )
-                    ),
+                    "schema": PRODUCT_SCHEMAS[transfer["method"]],
                     "status": "qualification_only",
                     "forecast_eligible": False,
                     "output": {
@@ -263,7 +263,7 @@ def _install_success_fakes(monkeypatch, request: dict) -> dict[str, int]:
                 }
                 assert kwargs["source_run_name"] == (
                     request["source_model"]["run"]
-                    if request["schema"] == HmsScenarioWorker.SOURCE_RUN_REQUEST_SCHEMA
+                    if request["source_model"].get("run_name_policy") == "preserve-source"
                     else "FF_lwi-r3-rank-001"
                 )
                 manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -271,11 +271,7 @@ def _install_success_fakes(monkeypatch, request: dict) -> dict[str, int]:
 
             monkeypatch.setattr(
                 worker_module.HmsSubbasinTransfer,
-                (
-                    "apply_delivered_transfer_map_to_dss"
-                    if transfer["method"] == HmsSubbasinTransfer.DELIVERED_METHOD
-                    else "apply_transfer_map_to_dss"
-                ),
+                SNAPPED_WRITERS.get(transfer["method"], "apply_transfer_map_to_dss"),
                 staticmethod(export_subbasin_transfer),
             )
         else:
@@ -446,9 +442,12 @@ def test_worker_rejects_spatial_transfer_identity_drift(tmp_path):
     assert not Path(request["workspace"]).exists()
 
 
-@pytest.mark.parametrize("method", sorted(SUBBASIN_PRODUCT_METHODS))
+@pytest.mark.parametrize(
+    "method,preserve_source",
+    [(method, False) for method in sorted(SUBBASIN_PRODUCT_METHODS - {HmsSubbasinTransfer.INTERVAL_ALIGNED_METHOD})]
+    + [(method, True) for method in sorted(SUBBASIN_PRODUCT_METHODS)],
+)
 @pytest.mark.parametrize("wrong_allocation", [False, True])
-@pytest.mark.parametrize("preserve_source", [False, True])
 def test_worker_exports_authenticated_subbasin_volume_transfer(
     tmp_path,
     monkeypatch,
@@ -460,7 +459,7 @@ def test_worker_exports_authenticated_subbasin_volume_transfer(
     transfer_map = tmp_path / "subbasin-volume-transfer-map.json"
     allocation_method = (
         HmsSubbasinTransfer.CENTER_METHOD
-        if method == HmsSubbasinTransfer.DELIVERED_METHOD
+        if method in SNAPPED_WRITERS
         else method
     )
     if wrong_allocation:
@@ -499,19 +498,35 @@ def test_worker_exports_authenticated_subbasin_volume_transfer(
         ):
             with pytest.raises(HmsScenarioWorkerError, match="requires request 1.2"):
                 HmsScenarioWorker._validate_request(dict(request, schema=schema))
-    # New request versions retain explicit older methods without changing them.
-    assert (
-        HmsScenarioWorker._validate_request(
-            dict(request, schema=HmsScenarioWorker.DELIVERED_REQUEST_SCHEMA)
-        )["spatial_transfer"]["method"]
-        == method
-    )
+    if method == HmsSubbasinTransfer.INTERVAL_ALIGNED_METHOD:
+        for previous in (HmsScenarioWorker.REQUEST_SCHEMA, HmsScenarioWorker.CENTER_REQUEST_SCHEMA,
+                         HmsScenarioWorker.DELIVERED_REQUEST_SCHEMA):
+            with pytest.raises(HmsScenarioWorkerError, match="requires static request 1.5"):
+                HmsScenarioWorker._validate_request(dict(request, schema=previous))
+    else:
+        # Request 1.2 accepts its existing methods with their original semantics.
+        assert (
+            HmsScenarioWorker._validate_request(
+                dict(request, schema=HmsScenarioWorker.DELIVERED_REQUEST_SCHEMA)
+            )["spatial_transfer"]["method"] == method
+        )
     if preserve_source:
-        request["schema"] = HmsScenarioWorker.SOURCE_RUN_REQUEST_SCHEMA
+        request["schema"] = (
+            HmsScenarioWorker.INTERVAL_ALIGNED_REQUEST_SCHEMA
+            if method == HmsSubbasinTransfer.INTERVAL_ALIGNED_METHOD
+            else HmsScenarioWorker.SOURCE_RUN_REQUEST_SCHEMA
+        )
         request["source_model"]["run_name_policy"] = "preserve-source"
         request["products"]["required_pathnames"][0][
             "pathname"
         ] = "//OUTLET/FLOW//5Minute/RUN:BASELINERUN/"
+    if method == HmsSubbasinTransfer.INTERVAL_ALIGNED_METHOD:
+        with pytest.raises(HmsScenarioWorkerError, match="requires static request 1.5"):
+            HmsScenarioWorker._validate_request(dict(request, schema=HmsScenarioWorker.SOURCE_RUN_REQUEST_SCHEMA))
+        schema_file = importlib.resources.files("hms_commander").joinpath(
+            "contracts/scenario-worker-request-v1.5.schema.json"
+        )
+        pytest.importorskip("jsonschema").validate(request, json.loads(schema_file.read_bytes()))
     request_path.write_text(json.dumps(request), encoding="utf-8")
     calls = _install_success_fakes(monkeypatch, request)
 
@@ -525,15 +540,7 @@ def test_worker_exports_authenticated_subbasin_volume_transfer(
     assert HmsScenarioWorker.run(request_path, result_path) == 0
     result = json.loads(result_path.read_text(encoding="utf-8"))
     transfer = result["products"]["spatial_transfer"]
-    assert transfer["schema"] == (
-        "hms-commander/subbasin-volume-excess-product/3.0"
-        if method == HmsSubbasinTransfer.DELIVERED_METHOD
-        else (
-            "hms-commander/subbasin-volume-excess-product/2.0"
-            if method == HmsSubbasinTransfer.CENTER_METHOD
-            else HmsSubbasinTransfer.PRODUCT_SCHEMA
-        )
-    )
+    assert transfer["schema"] == PRODUCT_SCHEMAS[method]
     assert transfer["status"] == "qualification_only"
     assert transfer["forecast_eligible"] is False
     assert transfer["record_count"] == 288

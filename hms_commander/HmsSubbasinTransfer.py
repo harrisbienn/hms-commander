@@ -495,6 +495,8 @@ class HmsSubbasinTransfer:
     AUDIT_SCHEMA = "hms-commander/subbasin-volume-transfer-audit/1.0"
     PRODUCT_SCHEMA = "hms-commander/subbasin-volume-excess-product/1.0"
     CENTER_METHOD = "hms-subbasin-centroid-full-cell-v1"
+    INTERVAL_ALIGNED_METHOD = "hms-subbasin-centroid-interval-aligned-v1"
+    INTERVAL_ALIGNED_ALGORITHM = "centroid-allocation-interval-end-floor-origin-v1"
     DELIVERED_METHOD = "hms-subbasin-centroid-delivered-v1"
     DELIVERED_ALGORITHM = "centroid-allocation-interval-start-floor-origin-v1"
     CENTER_ALGORITHM = "target-center-within-mesh-and-subbasin-full-cell-scaling-v1"
@@ -1349,6 +1351,68 @@ class HmsSubbasinTransfer:
         )
 
     @staticmethod
+    @log_call
+    def apply_interval_aligned_transfer_map_to_dss(
+        source_dss: str | Path,
+        transfer_map: Mapping[str, Any],
+        output_dss: str | Path,
+        output_pathname_selector: str,
+        *,
+        source_a_part: str,
+        source_run_name: str,
+        model_start: datetime,
+        model_end: datetime,
+        interval_minutes: int,
+        source_depth_units: str,
+        volume_tolerance: Mapping[str, Any],
+        readback_absolute_value_tolerance: float,
+    ) -> dict[str, Any]:
+        """Write each centroid excess frame over the interval ending at its HMS timestamp.
+
+        The published origin is snapped down to whole grid cells. Allocation
+        uses the original map coordinates so depths and spatial coverage match
+        the delivered centroid method.
+
+        Args:
+            source_dss: Run-owned HMS output or inspection copy.
+            transfer_map: Validated centroid/full-cell allocation map.
+            output_dss: New destination for the verified grid file.
+            output_pathname_selector: Exact grid family with blank D/E parts.
+            source_a_part: Exact source pathname A-part.
+            source_run_name: Exact HMS run name.
+            model_start: Naive beginning of the HMS source window.
+            model_end: Naive end of the HMS source window.
+            interval_minutes: Source interval and published grid duration.
+            source_depth_units: Depth unit in the HMS source series (IN or MM).
+            volume_tolerance: Explicit absolute/relative readback tolerances.
+            readback_absolute_value_tolerance: Maximum serialized depth error.
+
+        Returns:
+            Product 4.0 with source and published windows, both origins, hashes,
+            volume accounting and readback evidence.
+
+        Raises:
+            ValueError: Unsupported map, invalid series, units or settings.
+            FileExistsError: Any destination already exists.
+            RuntimeError: Publication or readback verification failed.
+        """
+        return HmsSubbasinTransfer._apply_transfer_map_to_dss(
+            source_dss,
+            transfer_map,
+            output_dss,
+            output_pathname_selector,
+            source_a_part=source_a_part,
+            source_run_name=source_run_name,
+            model_start=model_start,
+            model_end=model_end,
+            interval_minutes=interval_minutes,
+            source_depth_units=source_depth_units,
+            volume_tolerance=volume_tolerance,
+            readback_absolute_value_tolerance=readback_absolute_value_tolerance,
+            publication_convention="interval-end-aligned-snapped-origin",
+        )
+
+    @staticmethod
     def _apply_transfer_map_to_dss(
         source_dss: str | Path,
         transfer_map: Mapping[str, Any],
@@ -1367,16 +1431,19 @@ class HmsSubbasinTransfer:
     ) -> dict[str, Any]:
         normalized_map = HmsSubbasinTransfer.validate_transfer_map(transfer_map)
         center_selected = normalized_map["method"] == HmsSubbasinTransfer.CENTER_METHOD
-        if publication_convention not in {
-            "aligned-interval-end",
-            "delivered-interval-start-snapped-origin",
-        }:
+        snapped_publications = {
+            "delivered-interval-start-snapped-origin": (
+                HmsSubbasinTransfer.DELIVERED_METHOD, HmsSubbasinTransfer.DELIVERED_ALGORITHM, "3.0"
+            ),
+            "interval-end-aligned-snapped-origin": (
+                HmsSubbasinTransfer.INTERVAL_ALIGNED_METHOD, HmsSubbasinTransfer.INTERVAL_ALIGNED_ALGORITHM, "4.0"
+            ),
+        }
+        publication_identity = snapped_publications.get(publication_convention)
+        if publication_identity is None and publication_convention != "aligned-interval-end":
             raise ValueError("Unsupported publication convention")
-        delivered = publication_convention == "delivered-interval-start-snapped-origin"
-        if delivered and not center_selected:
-            raise ValueError(
-                "Delivered publication requires a centroid/full-cell allocation map"
-            )
+        if publication_identity is not None and not center_selected:
+            raise ValueError("Snapped publication requires a centroid/full-cell allocation map")
         tolerance = _normalized_volume_tolerance(volume_tolerance)
         try:
             readback_tolerance = float(readback_absolute_value_tolerance)
@@ -1455,10 +1522,11 @@ class HmsSubbasinTransfer:
         )
         boundaries = [model_start, *interval_ends.to_pydatetime().tolist()]
         publication_origin = list(target_grid["origin"])
-        if delivered:
+        if publication_convention == "delivered-interval-start-snapped-origin":
             boundaries = [
                 time + timedelta(minutes=interval_minutes) for time in boundaries
             ]
+        if publication_identity is not None:
             cell_size = target_grid["cell_size_meters"]
             publication_origin = [
                 math.floor(value / cell_size) * cell_size
@@ -1514,19 +1582,20 @@ class HmsSubbasinTransfer:
         }
         if center_selected:
             audit["area_basis"] = "selected-full-grid-cells"
-        if delivered:
+        if publication_identity is not None:
+            method, algorithm, schema_version = publication_identity
             publication = {
                 "convention": publication_convention,
                 "allocation_origin": list(target_grid["origin"]),
                 "dss_origin": publication_origin,
-                "label_offset_minutes": interval_minutes,
+                "label_offset_minutes": (boundaries[0] - model_start) // timedelta(minutes=1),
                 "start": boundaries[0].isoformat(timespec="seconds"),
                 "end": boundaries[-1].isoformat(timespec="seconds"),
                 "source_model_window": dict(audit["model_window"]),
             }
-            audit["schema"] = "hms-commander/subbasin-volume-transfer-audit/3.0"
-            audit["method"] = HmsSubbasinTransfer.DELIVERED_METHOD
-            audit["algorithm"] = HmsSubbasinTransfer.DELIVERED_ALGORITHM
+            audit["schema"] = f"hms-commander/subbasin-volume-transfer-audit/{schema_version}"
+            audit["method"] = method
+            audit["algorithm"] = algorithm
             audit["publication"] = publication
         audit["audit_sha256"] = _canonical_sha256(audit)
         HmsSubbasinTransfer._write_json_new(audit_path, audit)
@@ -1567,12 +1636,12 @@ class HmsSubbasinTransfer:
         }
         if center_selected:
             manifest["area_basis"] = "selected-full-grid-cells"
-        if delivered:
+        if publication_identity is not None:
             # Keep the original map's allocation identity separate from this
             # explicitly different temporal/spatial publication operation.
-            manifest["schema"] = "hms-commander/subbasin-volume-excess-product/3.0"
-            manifest["method"] = HmsSubbasinTransfer.DELIVERED_METHOD
-            manifest["algorithm"] = HmsSubbasinTransfer.DELIVERED_ALGORITHM
+            manifest["schema"] = f"hms-commander/subbasin-volume-excess-product/{schema_version}"
+            manifest["method"] = method
+            manifest["algorithm"] = algorithm
             manifest["publication"] = publication
             manifest["output"]["start"] = publication["start"]
             manifest["output"]["end"] = publication["end"]

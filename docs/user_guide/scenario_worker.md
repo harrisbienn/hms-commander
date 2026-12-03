@@ -227,6 +227,15 @@ requests 1.0/1.1 reject this method. Request 1.2 also supports older explicit
 methods with their unchanged publication behavior. No engineering acceptance
 or forecast eligibility is assigned.
 
+## Interval-aligned excess publication
+
+Static request `hms-commander/scenario-worker-request/1.5` supports
+`spatial_transfer.method = "hms-subbasin-centroid-interval-aligned-v1"`
+with `source_model.run_name_policy = "preserve-source"`. The worker uses the
+authenticated centroid/full-cell map and snaps the published origin to whole
+cells. Each grid covers the interval ending at the HMS source timestamp.
+The static result 1.0 authenticates product and audit 4.0.
+
 ## Preserving the source run identity
 
 Request `hms-commander/scenario-worker-request/1.3` requires
