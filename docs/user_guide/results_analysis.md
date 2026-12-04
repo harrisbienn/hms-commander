@@ -156,7 +156,13 @@ handoff = HmsResultsProducts.materialize_handoff(
 The destination directory must not already exist. Publication is atomic: an
 invalid checksum, duplicate output with a different transformation, metadata
 mismatch, incomplete time window, or failed qualification leaves no package at
-the requested destination. Successful output contains:
+the requested destination. Export and handoff each retry only the final directory
+rename on Windows errors 5, 32, or 33. Up to six waits total five seconds, with
+a six-second elapsed limit on starting another attempt. The same completed tree
+is used each time. An occupied destination stops publication immediately. A
+persistent error reports the original paths, Windows error, and attempts. A
+locked file can remain in the private staging directory after failed cleanup.
+Successful output contains:
 
 - `hydrologic-handoff.dss`, the consolidated RAS input;
 - `hydrologic-handoff-provenance.json`, a portable record of source hashes and

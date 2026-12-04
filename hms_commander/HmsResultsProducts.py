@@ -17,6 +17,7 @@ import pandas as pd
 
 from .Decorators import log_call
 from .LoggingConfig import get_logger
+from ._directory_publication import publish_directory as _publish_directory
 from .dss import DssCore
 from .dss.catalog import parse_pathname
 
@@ -113,6 +114,7 @@ class HmsResultsProducts:
         with tempfile.TemporaryDirectory(
             prefix=f".{output.name}-",
             dir=output.parent,
+            ignore_cleanup_errors=True,  # A locked file must not mask publication errors.
         ) as stage_name:
             stage = Path(stage_name)
             table_path = stage / HmsResultsProducts.TABLE_FILENAME
@@ -206,7 +208,7 @@ class HmsResultsProducts:
                 "assets": dict(sorted(assets.items())),
             }
             _write_json(stage / HmsResultsProducts.MANIFEST_FILENAME, manifest)
-            stage.replace(output)
+            _publish_directory(stage, output)
 
         logger.info(
             "Exported %s required HMS hydrograph mappings to %s",
@@ -338,6 +340,7 @@ class HmsResultsProducts:
         with tempfile.TemporaryDirectory(
             prefix=f".{output.name}-",
             dir=output.parent,
+            ignore_cleanup_errors=True,
         ) as stage_name:
             stage = Path(stage_name)
             handoff_dss = stage / HmsResultsProducts.HANDOFF_DSS_FILENAME
@@ -429,7 +432,7 @@ class HmsResultsProducts:
                 )
             )
             _write_json(manifest_path, manifest)
-            stage.replace(output)
+            _publish_directory(stage, output)
 
         final_dss = output / HmsResultsProducts.HANDOFF_DSS_FILENAME
         final_manifest = output / "products" / HmsResultsProducts.MANIFEST_FILENAME
