@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 
 from hms_commander import DssCore, HmsResultsProducts
+from hms_commander import _directory_publication as publication
 
 FLOW_PATH = "//J1/FLOW//5Minute/RUN:TEST/"
 LEFT_PATH = "//J1/FLOW//5Minute/HANDOFF:LEFT/"
@@ -178,6 +179,70 @@ def _handoff_mapping(
         "multiplier": multiplier,
         "offset": 0.0,
     }
+
+
+@pytest.mark.parametrize("product", ["export", "handoff"])
+def test_publication_retries_only_the_completed_tree(monkeypatch, tmp_path, product):
+    source = tmp_path / "results.dss"
+    source.write_bytes(b"input-dss")
+    output = tmp_path / product
+    rename = publication._rename_new_directory
+    snapshots = []
+
+    def reject_replay(*_args, **_kwargs):
+        pytest.fail("Publication attempted to repeat DSS materialization or extraction")
+
+    def refuse_first_publication(stage, destination):
+        if destination == output:
+            files = {
+                p.relative_to(stage): _sha256(p)
+                for p in stage.rglob("*")
+                if p.is_file()
+            }
+            snapshots.append((stage, files))
+            if len(snapshots) == 1:
+                monkeypatch.setattr(DssCore, "read_timeseries", reject_replay)
+                monkeypatch.setattr(
+                    HmsResultsProducts, "_write_handoff_subprocess", reject_replay
+                )
+                monkeypatch.setattr(
+                    HmsResultsProducts, "_export_handoff_subprocess", reject_replay
+                )
+                error = PermissionError("temporary lock")
+                error.winerror = 32
+                raise error
+        rename(stage, destination)
+
+    monkeypatch.setattr(publication, "_rename_new_directory", refuse_first_publication)
+    if product == "export":
+        _install_dss_fakes(monkeypatch, _frame())
+        HmsResultsProducts.export(
+            source, [{"mapping_id": "q", "pathname": FLOW_PATH}], output
+        )
+    else:
+        _install_handoff_dss_fakes(
+            monkeypatch, {(source.resolve(), FLOW_PATH): _frame()}
+        )
+        HmsResultsProducts.materialize_handoff(
+            [
+                _handoff_mapping(
+                    source,
+                    mapping_id="q",
+                    source_pathname=FLOW_PATH,
+                    output_pathname=LEFT_PATH,
+                )
+            ],
+            output,
+            model_start="2019-09-18T13:00:00",
+            model_end="2019-09-18T13:10:00",
+        )
+    assert len(snapshots) == 2
+    assert snapshots[0] == snapshots[1]
+    assert snapshots[0][1] == {
+        p.relative_to(output): _sha256(p) for p in output.rglob("*") if p.is_file()
+    }
+    assert snapshots[0][1]
+    assert source.read_bytes() == b"input-dss"
 
 
 def test_export_is_deterministic_and_preserves_duplicate_path_mappings(
