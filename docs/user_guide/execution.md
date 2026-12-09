@@ -57,6 +57,20 @@ scanned across the entire stream, including discarded bytes. A completion print
 does not override `readf fail`, `DataFormatException`, temporal-reader failures
 or `NullPointerException`.
 
+When a generated script catches a compute exception, it writes the original
+traceback to stderr before the exit handler runs. For a Java exception, it also
+writes the Java stack trace and any nested causes. An explicit compute failure
+or HMS warning 15303 identifying an aborted run takes precedence over a zero
+exit code. A batch script continues with the remaining runs and reports a failed
+invocation if any compute raises an exception.
+
+For a scenario worker result classified as `aborted_run`, start with the run
+log named in the error message. The message includes the last HMS error between
+the matching run start and abort when available. The launcher logs the path to
+that invocation's `process.json`. Inspect the adjacent `stderr.log` for the
+traceback and `stdout.log` for engine messages. HMS may report only a generic
+simulation failure.
+
 The isolated DSS handoff, product-export, boundary-transform and grid-writer
 helpers use the same supervision. They pass the explicit DSS trust/download
 settings described in [DSS operations](dss_operations.md#verified-native-runtime).

@@ -56,6 +56,24 @@ from ._process import native_environment, run_owned
 
 logger = get_logger(__name__)
 
+# Jython's Python traceback omits causes attached to Java exceptions.
+_COMPUTE_DIAGNOSTICS = r'''
+from java.lang import Exception as JavaException
+import traceback
+
+def _compute(method, name):
+    try:
+        method(name)
+    except (Exception, JavaException):
+        sys.stderr.write("\nHMS_COMMANDER_COMPUTE_FAILED\n")
+        exc_type, error, tb = sys.exc_info()
+        traceback.print_exception(exc_type, error, tb)
+        if isinstance(error, JavaException):
+            error.printStackTrace()
+        sys.stderr.flush()
+        raise
+'''
+
 
 def _jython_literal(value: Any) -> str:
     """Encode built-in data as ASCII source understood by both Jython branches.
@@ -386,6 +404,8 @@ JythonHms.Exit(0)
             has_error = has_error or HmsJython._native_failure(result.markers)
 
             success = (script_ended or computation_completed) and not has_error
+            if not success:
+                logger.error("HEC-HMS process evidence: %s", result.evidence_path)
 
             return success, stdout, stderr
 
@@ -541,6 +561,8 @@ JythonHms.Exit(0)
             has_error = has_error or HmsJython._native_failure(result.markers)
 
             success = (result.returncode == 0 or computation_completed) and not has_error
+            if not success:
+                logger.error("HEC-HMS process evidence: %s", result.evidence_path)
 
             return success, stdout, stderr
 
@@ -558,8 +580,13 @@ JythonHms.Exit(0)
 
     @staticmethod
     def _native_failure(markers) -> bool:
-        """Native read failures invalidate success even outside the retained tail."""
-        failures = {"readf fail", "DataFormatException", "Failed to create TemporalDataReader", "NullPointerException"}
+        """Reject compute aborts and native read failures across the full streams."""
+        failures = {
+            "WARNING 15303", "readf fail", "DataFormatException",
+            "Failed to create TemporalDataReader", "NullPointerException",
+        }
+        if "HMS_COMMANDER_COMPUTE_FAILED" in markers["stderr"]:
+            return True
         return bool(failures & (markers["stdout"] | markers["stderr"]))
 
     @staticmethod
@@ -807,7 +834,7 @@ import sys
         # Python 3 compatible script (HMS 4.x)
         script = HmsJython.SCRIPT_HEADER.format(
             timestamp=datetime.now().isoformat()
-        )
+        ) + _COMPUTE_DIAGNOSTICS
 
         # Open project
         script += f'''
@@ -839,9 +866,9 @@ except Exception as e:
 # Compute the simulation run
 run_name = {_jython_name(run_name, "run_name")}
 try:
-    JythonHms.ComputeRun(run_name)
+    _compute(JythonHms.ComputeRun, run_name)
     print("Computation completed for: " + run_name)
-except Exception as e:
+except (Exception, JavaException) as e:
     print("Error during computation: " + str(e))
     JythonHms.Exit(1)
 '''
@@ -876,7 +903,7 @@ except Exception as e:
         """
         script = HmsJython.SCRIPT_HEADER_PY2.format(
             timestamp=datetime.now().isoformat()
-        )
+        ) + _COMPUTE_DIAGNOSTICS
 
         # Python 2 compatible code
         script += f'''
@@ -894,9 +921,9 @@ except Exception, e:
 # Compute the simulation run
 run_name = {_jython_name(run_name, "run_name")}
 try:
-    JythonHms.Compute(run_name)
+    _compute(JythonHms.Compute, run_name)
     print "Computation completed for: " + run_name
-except Exception, e:
+except (Exception, JavaException), e:
     print "Error during computation: " + str(e)
     JythonHms.Exit(1)
 '''
@@ -942,7 +969,7 @@ JythonHms.Exit(0)
 
         script = HmsJython.SCRIPT_HEADER.format(
             timestamp=datetime.now().isoformat()
-        )
+        ) + _COMPUTE_DIAGNOSTICS
 
         # Open project
         script += f'''
@@ -965,7 +992,7 @@ results = {{}}
 for run_name in run_names:
     try:
         print("Computing: " + run_name)
-        JythonHms.ComputeRun(run_name)
+        _compute(JythonHms.ComputeRun, run_name)
         results[run_name] = "Success"
         print("Completed: " + run_name)
 '''
@@ -976,7 +1003,7 @@ for run_name in run_names:
 '''
 
         script += '''
-    except Exception as e:
+    except (Exception, JavaException) as e:
         results[run_name] = "Failed: " + str(e)
         print("Error computing " + run_name + ": " + str(e))
 
@@ -1093,13 +1120,14 @@ except Exception as e:
 
         # Optionally run simulation
         if run_name is not None:
+            script += _COMPUTE_DIAGNOSTICS
             script += f'''
 # Compute simulation with modified parameters
 run_name = {_jython_name(run_name, "run_name")}
 try:
-    JythonHms.ComputeRun(run_name)
+    _compute(JythonHms.ComputeRun, run_name)
     print("Computation completed: " + run_name)
-except Exception as e:
+except (Exception, JavaException) as e:
     print("Error during computation: " + str(e))
     JythonHms.Exit(1)
 
@@ -1165,7 +1193,7 @@ except Exception as e:
 
         script = HmsJython.SCRIPT_HEADER.format(
             timestamp=datetime.now().isoformat()
-        )
+        ) + _COMPUTE_DIAGNOSTICS
 
         script += f'''
 # Calibration script for HEC-HMS
@@ -1219,9 +1247,9 @@ for element_name, params in calibration_params.items():
 
 # Run simulation
 try:
-    JythonHms.ComputeRun(run_name)
+    _compute(JythonHms.ComputeRun, run_name)
     print("CALIBRATION_COMPLETE: " + run_name)
-except Exception as e:
+except (Exception, JavaException) as e:
     print("CALIBRATION_ERROR: " + str(e))
     JythonHms.Exit(1)
 
