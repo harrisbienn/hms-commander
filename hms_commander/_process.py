@@ -4,6 +4,7 @@ import contextlib
 import ctypes
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -51,6 +52,10 @@ _MARKERS = (
     "Failed to create TemporalDataReader",
     "NullPointerException",
 )
+# Match whole diagnostic lines or their HMS prefix. Run and project names
+# echoed in success messages can contain the same words.
+_COMPUTE_FAILURE_LINE = re.compile(rb"\nHMS_COMMANDER_COMPUTE_FAILED\r?\n")
+_ABORTED_RUN_LINE = re.compile(rb'\nWARNING 15303:[ \t]+Aborted run "')
 # The child cannot start native code until the parent has installed its ownership
 # boundary. This closes the Popen -> AssignProcessToJobObject escape race.
 _LAUNCHER = (
@@ -266,7 +271,7 @@ class _Capture:
         self.error = None
 
     def drain(self, pipe):
-        overlap = b""
+        overlap = b"\n"
         try:
             with self.path.open("xb") as log:
                 while chunk := pipe.read1(65536):
@@ -274,6 +279,10 @@ class _Capture:
                     for marker in _MARKERS:
                         if marker.encode() in sample:
                             self.markers.add(marker)
+                    if _COMPUTE_FAILURE_LINE.search(sample):
+                        self.markers.add("HMS_COMMANDER_COMPUTE_FAILED")
+                    if _ABORTED_RUN_LINE.search(sample):
+                        self.markers.add("WARNING 15303")
                     overlap = sample[-128:]
                     self.total += len(chunk)
                     keep = chunk[: max(0, self.log_limit - self.retained)]

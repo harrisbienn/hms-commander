@@ -622,19 +622,27 @@ def test_worker_writes_failure_result_for_timeout(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("changes", "classification"),
+    ("changes", "classification", "run_error"),
     [
         (
             {"completion_marker_found": False},
             "missing_completion_marker",
+            "",
         ),
         (
             {"status": "failed", "abort_marker_found": True},
             "aborted_run",
+            "ERROR 40516: Synthetic precipitation input is missing.",
+        ),
+        (
+            {"status": "failed", "abort_marker_found": True},
+            "aborted_run",
+            "",
         ),
         (
             {"status": "failed", "dss_size_bytes": 0},
             "empty_output",
+            "",
         ),
     ],
 )
@@ -643,12 +651,23 @@ def test_worker_classifies_failed_execution_artifacts(
     monkeypatch,
     changes,
     classification,
+    run_error,
 ):
     request, request_path, result_path = _request(tmp_path)
     _install_success_fakes(monkeypatch, request)
     worker_module = importlib.import_module("hms_commander.HmsScenarioWorker")
 
     def failed_execute(workspace, **_kwargs):
+        if classification == "aborted_run":
+            workspace.log_file.write_text(
+                'NOTE 15301: Began computing simulation run "Earlier".\n'
+                "ERROR 99999: Earlier unrelated diagnostic.\n"
+                f'NOTE 15301: Began computing simulation run "{workspace.run_name}".\n'
+                f"{run_error}\n"
+                f'WARNING 15303: Aborted run "{workspace.run_name}".\n'
+                "ERROR 99999: Later unrelated diagnostic.\n",
+                encoding="utf-8",
+            )
         values = {
             "scenario_id": workspace.scenario_id,
             "status": "failed",
@@ -677,6 +696,16 @@ def test_worker_classifies_failed_execution_artifacts(
     assert HmsScenarioWorker.run(request_path, result_path) == 4
     result = json.loads(result_path.read_text(encoding="utf-8"))
     assert result["error"]["classification"] == classification
+    assert result["error"]["retryable"] is True
+    if classification == "aborted_run":
+        message = result["error"]["message"]
+        assert "WARNING 15303" in message
+        if run_error:
+            assert run_error in message
+        else:
+            assert "Last HMS error" not in message
+        assert "99999" not in message
+        assert result["execution"]["log_file"] in message
     assert result["execution"]["status"] == "failed"
     assert result["products"] is None
 

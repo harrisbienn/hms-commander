@@ -216,9 +216,10 @@ class HmsScenarioWorker:
             finally:
                 timings["execution_seconds"] = _elapsed(execution_started)
             execution = artifact.to_dict()
-            warnings = _hms_warning_lines(artifact.log_file)
+            log_lines = _hms_diagnostic_lines(artifact)
+            warnings = [line for line in log_lines if line.startswith("WARNING")]
             if artifact.status != "succeeded":
-                raise HmsScenarioWorker._artifact_failure(artifact)
+                raise HmsScenarioWorker._artifact_failure(artifact, log_lines)
 
             output_dss = _file_identity(artifact.dss_file)
             product_started = time.perf_counter()
@@ -1183,10 +1184,12 @@ class HmsScenarioWorker:
             )
 
     @staticmethod
-    def _artifact_failure(artifact: HmsRunArtifact) -> HmsScenarioWorkerError:
+    def _artifact_failure(
+        artifact: HmsRunArtifact, log_lines: Sequence[str]
+    ) -> HmsScenarioWorkerError:
         if artifact.abort_marker_found:
             classification = "aborted_run"
-            message = "HEC-HMS recorded an aborted run marker"
+            message = _hms_abort_message(artifact, log_lines)
         elif not artifact.completion_marker_found:
             classification = "missing_completion_marker"
             message = "HEC-HMS did not record the exact completion marker"
@@ -1562,18 +1565,42 @@ def _write_json_new(path: Path, payload: Mapping[str, Any]) -> Path:
     return path
 
 
-def _hms_warning_lines(path: Union[str, Path]) -> list[str]:
-    log_file = Path(path)
+def _hms_abort_message(artifact: HmsRunArtifact, log_lines: Sequence[str]) -> str:
+    message = (
+        f'HEC-HMS recorded WARNING 15303 for run "{artifact.run_name}". '
+        f'Run log: {artifact.log_file}.'
+    )
+    name = re.escape(artifact.run_name)
+    began = re.compile(rf'^NOTE 15301:\s+Began computing simulation run "{name}"')
+    aborted = re.compile(rf'^WARNING 15303:\s+Aborted run "{name}"')
+    in_run = False
+    last_error = ""
+    for line in log_lines:
+        if line.startswith("NOTE 15301:"):
+            in_run = bool(began.match(line))
+            last_error = ""
+        elif aborted.match(line):
+            if last_error:
+                message += f" Last HMS error before the abort: {last_error}"
+            break
+        elif in_run and line.startswith("ERROR"):
+            last_error = line if len(line) <= 512 else line[:509] + "..."
+    return message
+
+
+def _hms_diagnostic_lines(artifact: HmsRunArtifact) -> list[str]:
+    log_file = Path(artifact.log_file)
     if not log_file.is_file():
         return []
-    return [
-        line.strip()
-        for line in log_file.read_text(
-            encoding="utf-8",
-            errors="replace",
-        ).splitlines()
-        if line.lstrip().startswith("WARNING")
-    ]
+    prefixes = ("WARNING", "ERROR", "NOTE 15301:") if artifact.abort_marker_found else ("WARNING",)
+    try:
+        with log_file.open(encoding="utf-8", errors="replace") as log:
+            return [line.strip() for line in log if line.lstrip().startswith(prefixes)]
+    except OSError:
+        if not artifact.abort_marker_found:
+            raise
+        logger.warning("Could not reread HMS abort diagnostics from %s", log_file)
+        return []
 
 
 def _utc_now() -> str:
